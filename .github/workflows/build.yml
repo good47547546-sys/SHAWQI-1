@@ -1,0 +1,121 @@
+
+name: Build Shawqi 2500 APK
+
+on:
+  push:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Set up Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          flutter-version: '3.29.3'
+          channel: stable
+
+      - name: Extract project ZIP (any filename)
+        shell: bash
+        run: |
+          set -euo pipefail
+          ZIP_FILE="$(find . -maxdepth 1 -type f -iname '*.zip' -printf '%T@ %p\n' | sort -nr | head -n 1 | cut -d' ' -f2- || true)"
+          mkdir -p app
+
+          if [ -n "$ZIP_FILE" ]; then
+            echo "Using archive: $ZIP_FILE"
+            mkdir -p _project_source
+            unzip -q "$ZIP_FILE" -d _project_source
+
+            PUBSPEC="$(find _project_source -type f -name pubspec.yaml -print -quit)"
+            if [ -z "$PUBSPEC" ]; then
+              echo "ERROR: pubspec.yaml not found."
+              exit 1
+            fi
+
+            PROJECT_ROOT="$(dirname "$PUBSPEC")"
+            cp -a "$PROJECT_ROOT"/. app/
+          elif [ -f pubspec.yaml ]; then
+            cp -a . app/
+          else
+            echo "ERROR: Upload a project ZIP."
+            exit 1
+          fi
+
+          if [ ! -f app/keystore/release.keystore ] && [ -f app/keystore/release.keystore.b64 ]; then
+            base64 -d app/keystore/release.keystore.b64 > app/keystore/release.keystore
+          fi
+
+          test -f app/keystore/release.keystore || {
+            echo "ERROR: Signing keystore is missing."
+            exit 1
+          }
+
+      - name: Prepare Android project
+        working-directory: app
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          flutter create --platforms=android --org com.shawqi --project-name shawqi2500 .
+
+          rm -rf test
+
+          MANIFEST=android/app/src/main/AndroidManifest.xml
+
+          sed -i 's/android:label="[^"]*"/android:label="Shawqi 2500"/' "$MANIFEST"
+
+          if ! grep -q 'android.permission.INTERNET' "$MANIFEST"; then
+            sed -i 's#<application#<uses-permission android:name="android.permission.INTERNET"/>\n    <application#' "$MANIFEST"
+          fi
+
+          flutter pub get
+
+          if [ -f assets/icon.png ]; then
+            dart run flutter_launcher_icons
+          fi
+
+      - name: Build release APK
+        working-directory: app
+        run: flutter build apk --release
+
+      - name: Sign and verify APK
+        working-directory: app
+        shell: bash
+        env:
+          KEYSTORE_PASSWORD: ${{ secrets.APK_KEYSTORE_PASSWORD }}
+        run: |
+          set -euo pipefail
+
+          test -n "$KEYSTORE_PASSWORD" || {
+            echo "ERROR: Add APK_KEYSTORE_PASSWORD secret."
+            exit 1
+          }
+
+          BUILD_TOOLS="$(find "$ANDROID_HOME/build-tools" -mindepth 1 -maxdepth 1 -type d | sort -V | tail -n 1)"
+
+          "$BUILD_TOOLS/apksigner" sign \
+            --ks keystore/release.keystore \
+            --ks-key-alias shawqi \
+            --ks-pass "pass:$KEYSTORE_PASSWORD" \
+            --key-pass "pass:$KEYSTORE_PASSWORD" \
+            --out ../Shawqi2500.apk \
+            build/app/outputs/flutter-apk/app-release.apk
+
+          "$BUILD_TOOLS/apksigner" verify --verbose ../Shawqi2500.apk
+
+      - name: Upload APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Shawqi2500-APK
+          path: Shawqi2500.apk
+          if-no-files-found: error
